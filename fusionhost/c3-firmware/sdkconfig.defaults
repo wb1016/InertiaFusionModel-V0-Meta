@@ -1,0 +1,5 @@
+# FusionHost C3 — sdkconfig defaults (ESP-IDF 6.x, target esp32c3)
+CONFIG_IDF_TARGET="esp32c3"
+# 1 kHz tick keeps SPI frame timing tight
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

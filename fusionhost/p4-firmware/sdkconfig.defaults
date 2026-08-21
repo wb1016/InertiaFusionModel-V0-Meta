@@ -1,0 +1,19 @@
+# FusionHost P4 — sdkconfig defaults (ESP-IDF 6.x, target esp32p4)
+CONFIG_IDF_TARGET="esp32p4"
+# This board's ESP32-P4 is silicon revision v1.3.  IDF 6.2's default minimum
+# is v3.1 (which uses v3-only features: 400 MHz, Zbb, 32 PMP entries).  We
+# must target the v1.x range so the bootloader/app are built for this chip.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_100=y
+# P4 bootloader outgrows the default partition offset on esp32p4
+CONFIG_PARTITION_TABLE_OFFSET=0xc000
+# 1 kHz tick for strict 5 ms (200 Hz) fusion cadence
+CONFIG_FREERTOS_HZ=1000
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# SD card over SDIO (4-line, slot 1)
+CONFIG_FATFS_LONG_FILENAMES=y
+# 128 GB (SDXC) cards ship as exFAT — required for mounting cards >32 GB.
+# Without this, esp_vfs_fat_sdmmc_mount fails with FR_NO_FILESYSTEM.
+CONFIG_FATFS_EXFAT=y

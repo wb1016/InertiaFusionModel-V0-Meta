@@ -1,0 +1,30 @@
+{
+  "steps_per_degree": 8.8889,
+  "limit_deg": 90,
+  "server": { "host": "0.0.0.0", "port": 8080 },
+  "jobs_dir": "jobs",
+  "window": 8,
+  "disable_on_complete": true,
+  "serial": {
+    "baud": 115200,
+    "handshake_attempt_interval_s": 0.3,
+    "handshake_timeout_s": 2.0
+  },
+  "imu": {
+    "port": 8888,
+    "hosts": [],
+    "mdns_name": "imumanipulator-imu.local",
+    "rate_hz": 300,
+    "hello_timeout_s": 5.0
+  },
+  "watchdog": { "factor": 1.5, "margin_s": 3.0 },
+  "generator": {
+    "max_speed_dps": 120.0,
+    "max_accel_dpss": 90.0,
+    "max_disp_deg": 60.0,
+    "duration_s": 60.0,
+    "pattern": "sine",
+    "freq_hz": 0.5,
+    "seed": 1
+  }
+}

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IMUManipulator Web UI</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header>
+  <h1>IMUManipulator <span>Web UI</span></h1>
+  <div id="chips">
+    <span class="chip" id="chip-serial">Serial: —</span>
+    <span class="chip" id="chip-imu">IMU: —</span>
+    <span class="chip" id="chip-state">State: —</span>
+  </div>
+  <div id="gauges">
+    <span class="gauge"><label>Bat</label><span id="g-bat">—</span></span>
+    <span class="gauge"><label>INA V</label><span id="g-ina-v">—</span></span>
+    <span class="gauge"><label>INA I</label><span id="g-ina-i">—</span></span>
+    <span class="gauge"><label>INA P</label><span id="g-ina-p">—</span></span>
+    <span class="gauge"><label>Ping</label><span id="g-ping">—</span></span>
+    <span class="gauge"><label>Mode</label><span id="g-mode">—</span></span>
+    <span class="gauge"><label>Rec</label><span id="g-rec">—</span></span>
+  </div>
+</header>
+
+<main>
+  <aside id="controls">
+
+    <section class="panel">
+      <h2>Connection</h2>
+      <div class="row">
+        <select id="sel-port"></select>
+        <button id="btn-refresh-ports" title="Refresh port list">⟳</button>
+      </div>
+      <div class="row">
+        <button id="btn-discover" class="primary">Auto-discover</button>
+        <button id="btn-serial-connect">Connect</button>
+        <button id="btn-serial-disconnect">Disconnect</button>
+      </div>
+      <div class="row">
+        <input id="inp-imu-host" placeholder="ESP32 IP, e.g. 192.168.1.50">
+        <input id="inp-imu-port" type="number" value="8888" title="TCP port">
+      </div>
+      <div class="row">
+        <button id="btn-imu-auto">IMU auto-connect</button>
+        <button id="btn-imu-connect">Connect</button>
+        <button id="btn-imu-disconnect">Disconnect</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>IMU Mode &amp; Recording</h2>
+      <label>Mode
+        <select id="sel-imu-mode">
+          <option value="dual">Dual fusion (VQF + NN)</option>
+          <option value="single">Single fusion + record (P4 saves raw+VQF to SD)</option>
+        </select>
+      </label>
+      <div class="row">
+        <button id="btn-imu-mode-apply">Apply mode</button>
+        <button id="btn-rec-start" class="primary">Start recording</button>
+        <button id="btn-rec-stop">Stop recording</button>
+      </div>
+      <div id="imu-mode-status" class="note"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Generate GCode</h2>
+      <label>Max speed <input id="gen-speed" type="number" value="120" min="1" max="750" step="1"> °/s</label>
+      <label>Max accel <input id="gen-accel" type="number" value="90" min="1" step="1"> °/s²</label>
+      <label>Max displacement <input id="gen-disp" type="number" value="60" min="1" max="90" step="1"> °</label>
+      <label>Duration <input id="gen-dur" type="number" value="60" min="1" step="1"> s</label>
+      <label>Pattern
+        <select id="gen-pattern">
+          <option value="sine">sine sweep</option>
+          <option value="step">step sequence</option>
+        </select>
+      </label>
+      <label>Frequency <input id="gen-freq" type="number" value="0.5" min="0.01" max="5" step="0.1"> Hz</label>
+      <label>Seed <input id="gen-seed" type="number" value="1" step="1"></label>
+      <button id="btn-generate" class="primary">Generate GCode</button>
+      <div id="gen-result" class="note"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Level &amp; Zero</h2>
+      <p class="hint">1. Power on the device.<br>
+         2. Level it with the mechanical jig.<br>
+         3. Press the button — all steppers enable and the position counters are zeroed.</p>
+      <button id="btn-zero" class="primary">Enable &amp; Zero</button>
+      <div id="zero-status" class="note"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Job</h2>
+      <div id="drop">Drop .gcode here — or
+        <label class="link">browse<input id="file-input" type="file" accept=".gcode" hidden></label>
+      </div>
+      <ul id="job-list"></ul>
+      <div id="job-summary" class="note"></div>
+      <div class="row">
+        <button id="btn-start" class="primary">Start</button>
+        <button id="btn-stop">Stop</button>
+      </div>
+      <div id="job-progress"><div id="job-bar"></div></div>
+      <div id="job-progress-text" class="note"></div>
+    </section>
+
+  </aside>
+
+  <section id="charts">
+    <div class="panel chart-panel"><h2>Acceleration — commanded (°/s²)</h2><div class="chart" id="chart-accel"></div></div>
+    <div class="panel chart-panel"><h2>Speed — commanded (°/s)</h2><div class="chart" id="chart-vel"></div></div>
+    <div class="panel chart-panel"><h2>Displacement — commanded (°)</h2><div class="chart" id="chart-disp"></div></div>
+    <div class="panel chart-panel"><h2>IMU Roll (°)</h2><div class="chart" id="chart-roll"></div></div>
+    <div class="panel chart-panel"><h2>IMU Pitch (°)</h2><div class="chart" id="chart-pitch"></div></div>
+    <div class="panel chart-panel"><h2>IMU Yaw (°)</h2><div class="chart" id="chart-yaw"></div></div>
+    <div class="panel chart-panel" id="raw-accel-panel" hidden><h2>IMU Accel — raw (g)</h2><div class="chart" id="chart-raw-accel"></div></div>
+    <div class="panel chart-panel" id="raw-gyro-panel" hidden><h2>IMU Gyro — raw (dps)</h2><div class="chart" id="chart-raw-gyro"></div></div>
+  </section>
+</main>
+
+<section class="panel" id="log-panel">
+  <div id="log-head">
+    <h2>Execution Log</h2>
+    <label><input type="checkbox" id="chk-autoscroll" checked> auto-scroll</label>
+    <button id="btn-log-clear">Clear</button>
+  </div>
+  <div id="log"></div>
+</section>
+
+<script src="charts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

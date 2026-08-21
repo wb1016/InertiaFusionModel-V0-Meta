@@ -1,0 +1,261 @@
+/* IMUManipulator Web UI — dark, dense, functional. */
+
+:root {
+  --bg: #14161a;
+  --panel: #1d2026;
+  --border: #2c3038;
+  --text: #d6d9de;
+  --dim: #8a909c;
+  --accent: #4f9cf9;
+  --ok: #6fbf73;
+  --err: #ff6b6b;
+  --warn: #ffb74d;
+  font-size: 14px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, sans-serif;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ---------------- header ---------------- */
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+header h1 span { color: var(--accent); font-weight: 400; }
+#chips { display: flex; gap: 8px; }
+#gauges { display: flex; gap: 12px; flex-wrap: wrap; margin-left: 24px; }
+.gauge { display: inline-flex; align-items: baseline; gap: 6px;
+         background: var(--panel); border: 1px solid var(--border);
+         border-radius: 6px; padding: 3px 10px; font-size: 12px; }
+.gauge label { color: var(--dim); font-size: 11px; text-transform: uppercase;
+               letter-spacing: 0.04em; }
+.chip {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 12px;
+  color: var(--dim);
+  background: var(--panel);
+}
+.chip.ok { color: var(--ok); border-color: #3a5c3d; }
+.chip.err { color: var(--err); border-color: #6b3535; }
+.chip.off { color: var(--dim); }
+.chip.busy { color: var(--warn); border-color: #6b5a35; }
+
+/* ---------------- layout ---------------- */
+
+main {
+  display: grid;
+  grid-template-columns: 340px 1fr;
+  gap: 10px;
+  padding: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#controls {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+#charts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-auto-rows: minmax(140px, 1fr);
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+#log-panel {
+  margin: 0 10px 10px;
+  flex: none;
+  height: 180px;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------------- panels ---------------- */
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.panel h2 {
+  font-size: 13px;
+  margin: 0 0 8px;
+  color: var(--dim);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.chart-panel { display: flex; flex-direction: column; min-height: 0; }
+.chart { flex: 1; min-height: 0; }
+
+/* ---------------- controls ---------------- */
+
+.row { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+.row:last-child { margin-bottom: 0; }
+
+label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--dim);
+  font-size: 13px;
+}
+label input, label select { width: 130px; }
+
+input, select, button {
+  background: #262a31;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-size: 13px;
+  font-family: inherit;
+}
+input:focus, select:focus { outline: 1px solid var(--accent); }
+
+button {
+  cursor: pointer;
+  user-select: none;
+}
+button:hover { background: #2e333c; }
+button:active { background: #353b45; }
+button.primary { background: #2b4a72; border-color: #3a5d8f; }
+button.primary:hover { background: #34588a; }
+
+select { max-width: 100%; }
+
+.note { font-size: 12px; color: var(--dim); margin-top: 6px; word-break: break-word; }
+.hint { font-size: 12px; color: var(--dim); line-height: 1.5; margin: 0 0 8px; }
+
+.link { color: var(--accent); cursor: pointer; text-decoration: underline; }
+
+/* ---------------- job panel ---------------- */
+
+#drop {
+  border: 2px dashed var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  text-align: center;
+  color: var(--dim);
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+#drop.over { border-color: var(--accent); background: #1d2430; }
+
+#job-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  max-height: 130px;
+  overflow-y: auto;
+}
+#job-list li {
+  padding: 4px 6px;
+  font-size: 12px;
+  color: var(--dim);
+  cursor: pointer;
+  border-radius: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#job-list li:hover { background: #262a31; color: var(--text); }
+
+#job-progress {
+  height: 6px;
+  background: #262a31;
+  border-radius: 3px;
+  margin-top: 8px;
+  overflow: hidden;
+}
+#job-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 0.2s;
+}
+
+/* ---------------- log ---------------- */
+
+#log-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: none;
+}
+#log-head h2 { margin: 0; flex: 1; }
+#log-head label { margin: 0; font-size: 12px; color: var(--dim); }
+
+#log {
+  flex: 1;
+  overflow-y: auto;
+  font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding-top: 6px;
+  min-height: 0;
+}
+.log-line { white-space: pre-wrap; word-break: break-all; color: var(--dim); }
+.log-line.cmd { color: var(--accent); }
+.log-line.error { color: var(--err); }
+.log-line.banner { color: #c792ea; }
+.log-line.ok { color: var(--ok); }
+.log-line.info { color: #7fdbca; }
+.log-line.imu { color: #c3a6ff; }
+
+/* ---------------- toast ---------------- */
+
+#toast {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%) translateY(80px);
+  background: #2b4a72;
+  border: 1px solid #3a5d8f;
+  color: var(--text);
+  padding: 8px 16px;
+  border-radius: 6px;
+  font-size: 13px;
+  opacity: 0;
+  transition: all 0.25s;
+  pointer-events: none;
+  max-width: 70vw;
+}
+#toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+#toast.error { background: #5c2a2a; border-color: #8f3a3a; }
+
+/* ---------------- scrollbars ---------------- */
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: #343a44; border-radius: 4px; }
+::-webkit-scrollbar-track { background: transparent; }

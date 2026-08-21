@@ -1,0 +1,11 @@
+menu "FusionHost C3"
+
+config FUSIONHOST_WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+
+config FUSIONHOST_WIFI_PASSWORD
+    string "Wi-Fi password"
+    default ""
+
+endmenu
