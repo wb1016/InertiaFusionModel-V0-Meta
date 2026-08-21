@@ -6,7 +6,7 @@ from server import fwproto
 
 
 def test_banner_and_idle():
-    ev = fwproto.parse_line("[00:00:00.205]IMUManipulator v2.0 — 3-axis gyro manipulator")
+    ev = fwproto.parse_line("[00:00:00.205]IMUManipulator v2.0 - 3-axis gyro manipulator")
     assert ev["type"] == "banner"
     assert ev["ts_ms"] == 205
     ev = fwproto.parse_line("[00:00:00.205]   IDLE")
@@ -27,12 +27,12 @@ def test_enable_disable():
 
 
 def test_start_and_done():
-    ev = fwproto.parse_line("[00:00:05.124]   START M0 steps=800  → pos=800 steps  (89.98°)")
+    ev = fwproto.parse_line("[00:00:05.124]   START M0 steps=800  -> pos=800 steps  (89.98deg)")
     assert ev["type"] == "start"
     assert ev["motor"] == 0 and ev["steps"] == 800
     assert ev["pos_steps"] == 800 and abs(ev["pos_deg"] - 89.98) < 1e-6
 
-    ev = fwproto.parse_line("[00:00:05.731]   DONE  M2  pos=200 steps  (22.50°)")
+    ev = fwproto.parse_line("[00:00:05.731]   DONE  M2  pos=200 steps  (22.50deg)")
     assert ev["type"] == "done"
     assert ev["motor"] == 2 and ev["pos_steps"] == 200
 
@@ -46,15 +46,15 @@ def test_group_events():
     assert ev["type"] == "group_done"
 
     ev = fwproto.parse_line(
-        "[00:00:06.612]   Final positions:  M0=800 steps  (89.98°)  "
-        "M1=-400 steps  (-44.99°)  M2=200 steps  (22.50°)")
+        "[00:00:06.612]   Final positions:  M0=800 steps  (89.98deg)  "
+        "M1=-400 steps  (-44.99deg)  M2=200 steps  (22.50deg)")
     assert ev["type"] == "final_positions"
     assert [(p["motor"], p["steps"]) for p in ev["positions"]] == [(0, 800), (1, -400), (2, 200)]
     assert abs(ev["positions"][1]["deg"] - (-44.99)) < 1e-6
 
 
 def test_zeroed():
-    ev = fwproto.parse_line("[00:00:02.000]   Motor 1 zeroed  (was -400 steps, -44.99°)")
+    ev = fwproto.parse_line("[00:00:02.000]   Motor 1 zeroed  (was -400 steps, -44.99deg)")
     assert ev["type"] == "motor_zeroed"
     assert ev["motor"] == 1 and ev["old_steps"] == -400
 
@@ -62,7 +62,7 @@ def test_zeroed():
 def test_status_block():
     ev = fwproto.parse_line("[00:00:01.000] STATUS:")
     assert ev["type"] == "status_begin"
-    ev = fwproto.parse_line("  M0: en=1  pos=0 steps  (0.00°)  moving=N")
+    ev = fwproto.parse_line("  M0: en=1  pos=0 steps  (0.00deg)  moving=N")
     assert ev["type"] == "motor_state"
     assert ev["motor"] == 0 and ev["enabled"] is True and not ev["moving"]
     ev = fwproto.parse_line("  Queue: 3/32")
@@ -74,11 +74,11 @@ def test_status_block():
 
 
 def test_errors_and_estop():
-    ev = fwproto.parse_line("[00:00:07.000] ERROR: command queue full — command dropped")
+    ev = fwproto.parse_line("[00:00:07.000] ERROR: command queue full - command dropped")
     assert ev["type"] == "error"
     assert "queue full" in ev["message"]
 
-    ev = fwproto.parse_line("[00:00:07.000] EMERGENCY STOP — all motors disabled, queue flushed")
+    ev = fwproto.parse_line("[00:00:07.000] EMERGENCY STOP - all motors disabled, queue flushed")
     assert ev["type"] == "estop"
 
     ev = fwproto.parse_line("[00:00:07.000] E-stop cleared by motor enable")

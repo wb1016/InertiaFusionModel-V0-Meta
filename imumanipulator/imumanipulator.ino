@@ -1,14 +1,14 @@
 // ============================================================================
-// imumanipulator.ino — 3-Axis Gyroscope Manipulator Controller
+// imumanipulator.ino - 3-Axis Gyroscope Manipulator Controller
 // ============================================================================
 // Target:  ATmega1284P on Ender-3 Melzi board (MightyCore / urboot bootloader)
 // Purpose: Benchmarks 6-axis IMUs by rotating them through known trajectories.
 //
 // Hardware Pin Mapping (Ender-3 Melzi v1.1.x):
 //   Motor 0 (X):  STEP=PD7(D15), DIR=PC5(D21), ENA=PD6(D14)
-//   Motor 1 (Y):  STEP=PC6(D22), DIR=PC7(D23), ENA=PD6(D14)  ← shared w/ X
+//   Motor 1 (Y):  STEP=PC6(D22), DIR=PC7(D23), ENA=PD6(D14)  <- shared w/ X
 //   Motor 2 (Z):  STEP=PB3(D3),  DIR=PB2(D2),  ENA=PA5(D26)
-//   E-Stop btn:   PD2(D10) — external interrupt INT0 (wire to GND, uses pullup)
+//   E-Stop btn:   PD2(D10) - external interrupt INT0 (wire to GND, uses pullup)
 //
 // Microstepping: fixed at 16x by PCB (cannot be changed in software).
 // ============================================================================
@@ -19,11 +19,11 @@
 #include <string.h>
 
 // ---------------------------------------------------------------------------
-//  CONFIGURATION — tweak these for your manipulator
+//  CONFIGURATION - tweak these for your manipulator
 // ---------------------------------------------------------------------------
 
-// Steps per degree of rotation.  Default assumes 1.8° stepper, 16x microstep,
-// and NO additional gearing: 200 * 16 / 360 ≈ 8.889 steps/°.
+// Steps per degree of rotation.  Default assumes 1.8 deg stepper, 16x microstep,
+// and NO additional gearing: 200 * 16 / 360 ~= 8.889 steps/deg.
 // If your manipulator has gearing (e.g. belt drive, worm gear), set this:
 //   STEPS_PER_DEGREE = (motor_steps_per_rev * microsteps * gear_ratio) / 360.0
 #define STEPS_PER_DEGREE       8.8889f
@@ -43,19 +43,19 @@
 // Maximum line length for a single serial command (including terminator)
 #define SERIAL_BUF_SIZE        80
 
-// Step pulse width in microseconds (A4988 / DRV8825 need ≥ 1.9 µs)
+// Step pulse width in microseconds (A4988 / DRV8825 need >= 1.9 us)
 #define STEP_PULSE_US          3
 
-// Default acceleration in steps/s² (used when not specified in command)
+// Default acceleration in steps/s^2 (used when not specified in command)
 #define DEFAULT_ACCEL          800
 
 // Default max speed in steps/s (used when not specified in command)
 #define DEFAULT_MAX_SPEED      1500
 
-// Minimum step delay in µs  (capped to prevent missed steps at high speed)
+// Minimum step delay in us  (capped to prevent missed steps at high speed)
 #define MIN_STEP_DELAY_US      150
 
-// Maximum step delay in µs  (startup delay for acceleration ramp)
+// Maximum step delay in us  (startup delay for acceleration ramp)
 #define MAX_STEP_DELAY_US      4000
 
 // ---------------------------------------------------------------------------
@@ -76,18 +76,21 @@ static const MotorPins MOTOR_PINS[3] PROGMEM = {
   {  3,  2, 26 },   // Z: STEP=PB3(D3),  DIR=PB2(D2),  ENA=PA5(D26)
 };
 
-// Emergency-stop button (INT0 — external interrupt 0 on PD2 / D10)
+// Emergency-stop button (INT0 - external interrupt 0 on PD2 / D10)
 #define ESTOP_PIN              10
+
+// Always-on system cooling fan (FAN1 on PB4 / D4)
+#define FAN_PIN                4
 
 // ---------------------------------------------------------------------------
 //  GLOBAL STATE
 // ---------------------------------------------------------------------------
 
-// Per-motor tracking — volatile because ISR reads/writes enabled flags
+// Per-motor tracking - volatile because ISR reads/writes enabled flags
 static volatile bool    motorEnabled[3]  = { false, false, false };
 static volatile int32_t motorPosition[3] = { 0, 0, 0 };        // steps from home
 
-// Emergency stop flag — set by ISR, cleared only by explicit unlock command
+// Emergency stop flag - set by ISR, cleared only by explicit unlock command
 static volatile bool    estopActive = false;
 
 // Per-motor move state (allows simultaneous multi-axis moves)
@@ -97,7 +100,7 @@ typedef struct {
   bool     dir;           // direction (true = positive / CW)
 
   // Acceleration ramp state
-  uint32_t stepDelayUs;   // current delay between steps in µs
+  uint32_t stepDelayUs;   // current delay between steps in us
   uint32_t accelEndStep;  // step count at which acceleration ends
   uint32_t decelStart;    // step count at which deceleration begins
   uint32_t stepCount;     // steps taken so far in this move
@@ -148,7 +151,7 @@ static void clearQueue();
 static bool anyMotorActive();
 static void printTimestamp();
 static void printMotorState(uint8_t m);
-static void printReport(const char *msg);
+static void printReport(const __FlashStringHelper *msg);
 static void printAngle(int32_t steps);
 static bool queuePush(const char *cmd);
 static bool queuePop(char *out, uint8_t maxLen);
@@ -166,7 +169,7 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   while (!Serial) { /* wait for USB-serial on native-USB MCUs */ }
 
-  // Initialise motor pins — all disabled at startup
+  // Initialise motor pins - all disabled at startup
   for (uint8_t i = 0; i < 3; i++) {
     pinMode(motorStepPin(i), OUTPUT);
     pinMode(motorDirPin(i),  OUTPUT);
@@ -183,9 +186,13 @@ void setup() {
   pinMode(ESTOP_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(ESTOP_PIN), isrEstop, FALLING);
 
+  // System cooling fan - always on
+  pinMode(FAN_PIN, OUTPUT);
+  digitalWrite(FAN_PIN, HIGH);
+
   // Startup banner
   delay(200);
-  printReport(F("IMUManipulator v2.0 — 3-axis gyro manipulator"));
+  printReport(F("IMUManipulator v2.0 - 3-axis gyro manipulator"));
   printTimestamp(); Serial.println(F("  IDLE"));
   Serial.println(F("Commands:"));
   Serial.println(F("  M<n> E / D              Enable / Disable motor n"));
@@ -195,7 +202,7 @@ void setup() {
   Serial.println(F("  ?                       Status"));
   Serial.println(F("  !                       Emergency stop"));
   Serial.println(F("  ;                       Separate multiple commands on one line"));
-  Serial.println(F("Note: M0/M1 share enable pin — enabling one affects both."));
+  Serial.println(F("Note: M0/M1 share enable pin - enabling one affects both."));
 }
 
 // ---------------------------------------------------------------------------
@@ -219,7 +226,7 @@ void loop() {
           while (*token == ' ' || *token == '\t') token++;
           if (*token != '\0') {
             if (!queuePush(token)) {
-              printReport(F("ERROR: command queue full — command dropped"));
+              printReport(F("ERROR: command queue full - command dropped"));
             }
           }
           token = strtok_r(NULL, ";", &saveptr);
@@ -252,7 +259,7 @@ void loop() {
 }
 
 // ---------------------------------------------------------------------------
-//  INTERRUPT SERVICE ROUTINE — Emergency Stop (INT0, falling edge)
+//  INTERRUPT SERVICE ROUTINE - Emergency Stop (INT0, falling edge)
 // ---------------------------------------------------------------------------
 
 void isrEstop() {
@@ -433,7 +440,7 @@ static void processCommand(const char *cmd) {
         if (maxSpeed < 10) maxSpeed = 10;
       }
 
-      // Single-axis: group-move tracking is OFF — DONE prints immediately
+      // Single-axis: group-move tracking is OFF - DONE prints immediately
       groupMoveActive = false;
       motorMoveStart(motor, steps, accel, maxSpeed);
       return;
@@ -462,7 +469,7 @@ static void enableMotor(uint8_t m) {
   Serial.print(F("  Motor ")); Serial.print(m);
   Serial.println(F(" ENABLED"));
   if (m == 0 || m == 1) {
-    Serial.println(F("     (M0/M1 share enable pin — both drivers powered)"));
+    Serial.println(F("     (M0/M1 share enable pin - both drivers powered)"));
   }
 }
 
@@ -503,7 +510,7 @@ static void emergencyStop() {
   clearQueue();
 
   printTimestamp();
-  Serial.println(F(" EMERGENCY STOP — all motors disabled, queue flushed"));
+  Serial.println(F(" EMERGENCY STOP - all motors disabled, queue flushed"));
   Serial.println(F("     Send 'M0 E' to re-enable."));
 }
 
@@ -522,15 +529,15 @@ static void abortAllMoves() {
 static bool motorMoveStart(uint8_t m, int32_t steps, uint32_t accel, uint32_t maxSpeed) {
   int32_t target = motorPosition[m] + steps;
 
-  // Validate against ±180° soft limits
+  // Validate against +/-180 deg soft limits
   if (target < -MAX_STEPS_FROM_HOME || target > MAX_STEPS_FROM_HOME) {
     printTimestamp();
     Serial.print(F(" ERROR: M")); Serial.print(m);
-    Serial.print(F(" move exceeds ±")); Serial.print(MAX_ANGLE_DEG);
-    Serial.print(F("°  (pos="));       Serial.print(motorPosition[m]);
+    Serial.print(F(" move exceeds +/-")); Serial.print(MAX_ANGLE_DEG);
+    Serial.print(F("deg  (pos="));       Serial.print(motorPosition[m]);
     Serial.print(F(" + "));            Serial.print(steps);
     Serial.print(F(" = "));            Serial.print(target);
-    Serial.print(F("  limit=±"));      Serial.print(MAX_STEPS_FROM_HOME);
+    Serial.print(F("  limit=+/-"));      Serial.print(MAX_STEPS_FROM_HOME);
     Serial.println(')');
     return false;
   }
@@ -546,17 +553,17 @@ static bool motorMoveStart(uint8_t m, int32_t steps, uint32_t accel, uint32_t ma
   // Acceleration constant:  c0 = 1e6 * sqrt(2 / accel)
   float c0 = 1000000.0f * sqrtf(2.0f / (float)accel);
 
-  // Steps needed to accelerate from 0 → maxSpeed:  n = v² / (2a)
+  // Steps needed to accelerate from 0 -> maxSpeed:  n = v^2 / (2a)
   uint32_t accelDist = (uint32_t)(((uint64_t)maxSpeed * maxSpeed) / (2UL * accel));
 
   uint32_t accelEnd, decelStart;
   if (accelDist * 2 >= totalSteps) {
-    // Triangular profile — peak speed never reached
+    // Triangular profile - peak speed never reached
     uint32_t half = totalSteps / 2;
     accelEnd   = half;
     decelStart = (totalSteps > half) ? half : totalSteps;
   } else {
-    // Trapezoidal profile — accel → cruise → decel
+    // Trapezoidal profile - accel -> cruise -> decel
     accelEnd   = accelDist;
     decelStart = totalSteps - accelDist;
   }
@@ -584,7 +591,7 @@ static bool motorMoveStart(uint8_t m, int32_t steps, uint32_t accel, uint32_t ma
   printTimestamp();
   Serial.print(F("  START M"));  Serial.print(m);
   Serial.print(F(" steps="));    Serial.print(steps);
-  Serial.print(F("  → pos="));   Serial.print(target);
+  Serial.print(F("  -> pos="));   Serial.print(target);
   Serial.print(F(" steps  ("));  printAngle(target); Serial.println(')');
 
   return true;
@@ -638,7 +645,7 @@ static void motorStep(uint8_t m) {
 }
 
 // ---------------------------------------------------------------------------
-//  MOTOR FINISH — called when a single motor's move completes
+//  MOTOR FINISH - called when a single motor's move completes
 // ---------------------------------------------------------------------------
 
 static void motorFinish(uint8_t m) {
@@ -674,7 +681,7 @@ static void motorFinish(uint8_t m) {
 }
 
 // ---------------------------------------------------------------------------
-//  COMMAND QUEUE — circular buffer
+//  COMMAND QUEUE - circular buffer
 // ---------------------------------------------------------------------------
 
 static bool queuePush(const char *cmd) {
@@ -728,7 +735,7 @@ static void printTimestamp() {
   uint32_t m  = s / 60;
   uint32_t h  = m / 60;
 
-  char buf[14];
+  char buf[16];
   sprintf_P(buf, PSTR("[%02lu:%02lu:%02lu.%03lu]"),
             h % 100, m % 60, s % 60, ms % 1000);
   Serial.print(buf);
@@ -744,10 +751,10 @@ static void printMotorState(uint8_t m) {
 
 static void printAngle(int32_t steps) {
   Serial.print((float)steps / STEPS_PER_DEGREE, 2);
-  Serial.print(F("°"));
+  Serial.print(F("deg"));
 }
 
-static void printReport(const char *msg) {
+static void printReport(const __FlashStringHelper *msg) {
   printTimestamp();
   Serial.print(' ');
   Serial.println(msg);

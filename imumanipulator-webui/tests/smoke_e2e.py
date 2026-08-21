@@ -93,7 +93,7 @@ async def main():
                     elif line == "Z*":
                         for m in (0, 1, 2):
                             state._evq.put_nowait(
-                                f"[00:00:01.100]   Motor {m} zeroed  (was 0 steps, 0.00°)")
+                                f"[00:00:01.100]   Motor {m} zeroed  (was 0 steps, 0.00deg)")
                     elif line.startswith("G "):
                         deltas, accel, maxv = {}, 600, 1200
                         for tok in line.split()[1:]:
@@ -116,9 +116,9 @@ async def main():
                             "[00:00:05.001]   GROUP-DONE  (all axes)")
                         state._evq.put_nowait(
                             "[00:00:05.001]   Final positions:  "
-                            f"M0={pos[0]} steps  (0.00°)  "
-                            f"M1={pos[1]} steps  (0.00°)  "
-                            f"M2={pos[2]} steps  (0.00°)")
+                            f"M0={pos[0]} steps  (0.00deg)  "
+                            f"M1={pos[1]} steps  (0.00deg)  "
+                            f"M2={pos[2]} steps  (0.00deg)")
                 await asyncio.sleep(0.01)
 
         device = asyncio.create_task(device_responder())
