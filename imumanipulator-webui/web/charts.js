@@ -121,11 +121,20 @@ class TSChart {
     const padL = 46, padR = 8, padT = 22, padB = 18;
     const pw = W - padL - padR, ph = H - padT - padB;
 
-    // --- time window (live and preview both capped at windowS) ---
+    // --- time window (live and preview both capped at windowS unless
+    //     fullWindow is set, in which case the whole job is shown) ---
     const isLive = this.series.some(s => s.pts.length > 0);
     const tEnd = this._lastT();
     let tStart;
-    if (isLive) tStart = Math.max(tEnd - this.opts.windowS, 0);
+    if (this.opts.fullWindow) {
+      // Whole job: from the earliest data point (or 0) to the latest.
+      let t0 = 0;
+      if (this._static && this._static.t.length) t0 = this._static.t[0];
+      for (const s of this.series) {
+        if (s.pts.length) { t0 = Math.min(t0, s.pts[0][0]); break; }
+      }
+      tStart = t0;
+    } else if (isLive) tStart = Math.max(tEnd - this.opts.windowS, 0);
     else if (this._static && this._static.t.length > 1)
       tStart = Math.max(tEnd - this.opts.windowS, this._static.t[0]);
     else { this._drawEmpty(ctx, padL, padT, pw, ph); return; }

@@ -18,8 +18,13 @@ DEFAULTS: dict[str, Any] = {
     "limit_deg": 90,
     "server": {"host": "0.0.0.0", "port": 8080},
     "jobs_dir": "jobs",
-    # Executor send window (firmware queue holds 32, no ack/flow control).
+    # Executor send window.  The firmware has a 64-byte hardware RX buffer and
+    # no flow control, so we pace sends with `inter_command_delay_s` so the
+    # firmware drains each command into its 32-slot queue before the next
+    # arrives.  Keeping several commands queued ahead lets the firmware chain
+    # consecutive G4 segments with no stop between them.
     "window": 8,
+    "inter_command_delay_s": 0.01,
     "disable_on_complete": True,
     "serial": {
         "baud": 115200,
@@ -36,13 +41,12 @@ DEFAULTS: dict[str, Any] = {
     },
     "watchdog": {"factor": 1.5, "margin_s": 3.0},
     "generator": {
-        "max_speed_dps": 120.0,
-        "max_accel_dpss": 90.0,
+        "max_speed_dps": 45.0,
+        "max_accel_dpss": 22.0,
         "max_disp_deg": 60.0,
         "duration_s": 60.0,
-        "pattern": "sine",
-        "freq_hz": 0.5,
-        "seed": 1,
+        "seg_rate_hz": 10.0,
+        "seed": 6767,
     },
 }
 

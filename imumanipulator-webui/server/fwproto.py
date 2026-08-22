@@ -148,3 +148,41 @@ def cmd_group_move(dx: int, dy: int, dz: int, accel: int, max_speed: int) -> str
     if len(line) > 79:
         raise ValueError(f"command too long ({len(line)} chars): {line}")
     return line
+
+
+def cmd_arc_move(dx: int, dy: int, dz: int, ci: int, cj: int, ck: int,
+                 accel: int, max_speed: int) -> str:
+    """Build a firmware arc-move line (G2/G3 dialect)."""
+    parts = ["G2"]
+    for axis, d in (("X", dx), ("Y", dy), ("Z", dz)):
+        if d:
+            parts.append(f"{axis}{d}")
+    for axis, c in (("I", ci), ("J", cj), ("K", ck)):
+        if c:
+            parts.append(f"{axis}{c}")
+    parts.append(f"A{accel}")
+    parts.append(f"V{max_speed}")
+    line = " ".join(parts)
+    if len(line) > 79:
+        raise ValueError(f"command too long ({len(line)} chars): {line}")
+    return line
+
+
+def cmd_cont_move(ax: int, ay: int, az: int, vx: int, vy: int, vz: int,
+                  dt: float) -> str:
+    """Build a firmware continuous-accel line (G4 dialect).
+
+    `ax/ay/az` are per-axis accel in steps/s^2; `vx/vy/vz` are the starting
+    velocities in steps/s; `dt` is the segment duration in seconds.  The
+    firmware integrates all axes continuously (no stop between segments).
+    """
+    parts = ["G4"]
+    for axis, a in (("AX", ax), ("AY", ay), ("AZ", az)):
+        parts.append(f"{axis}{a}")
+    for axis, v in (("VX", vx), ("VY", vy), ("VZ", vz)):
+        parts.append(f"{axis}{v}")
+    parts.append(f"D{dt:.4f}")
+    line = " ".join(parts)
+    if len(line) > 79:
+        raise ValueError(f"command too long ({len(line)} chars): {line}")
+    return line

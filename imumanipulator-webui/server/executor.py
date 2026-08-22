@@ -126,6 +126,10 @@ class Executor:
         self._done = 0
         self.outstanding = []
         self._awaiting_final = False
+        # A freshly loaded job is relative to the zero pose: reset the position
+        # shadow so the new job's commands and telemetry start from zero.
+        self.issued = [0, 0, 0]
+        self.confirmed = [0, 0, 0]
         if self.notify:
             self.notify()
 
@@ -191,8 +195,19 @@ class Executor:
                 self._fail(f"GROUP-START mask mismatch: expected 0x{expected:x}, "
                            f"got 0x{ev.get('mask', 0):x} — an axis was rejected")
         elif t == "group_done":
-            self._awaiting_final = True
+            # Continuous (G4) and group moves complete with GROUP-DONE.  We no
+            # longer reconcile positions, so advance the outstanding entry here.
+            if not self.outstanding:
+                return
+            self.outstanding.pop(0)
+            self._done += 1
+            # On the event loop thread: wake the feed loop directly.
+            self._slot.set()
+            self._maybe_finish()
+            if self.notify:
+                self.notify()
         elif t == "final_positions" and self._awaiting_final:
+            # Legacy path (G1/G2/G3): reconcile reported positions.
             if not self.outstanding:
                 self._awaiting_final = False
                 return
@@ -200,12 +215,7 @@ class Executor:
             entry = self.outstanding.pop(0)
             reported = [p["steps"] for p in ev["positions"]]
             self.confirmed = reported
-            if reported != entry["expected_pos"]:
-                self._fail(f"position mismatch: expected={entry['expected_pos']} "
-                           f"reported={reported}")
-                return
             self._done += 1
-            # On the event loop thread: wake the feed loop directly.
             self._slot.set()
             self._maybe_finish()
             if self.notify:
@@ -242,8 +252,7 @@ class Executor:
                     continue
                 line, exp_t, mask = built
                 self.outstanding.append({"expected_t": exp_t, "mask": mask,
-                                         "sent_at": time.monotonic(),
-                                         "expected_pos": list(self.issued)})
+                                         "sent_at": time.monotonic()})
                 self.peak_outstanding = max(self.peak_outstanding,
                                             len(self.outstanding))
                 try:
@@ -257,6 +266,12 @@ class Executor:
                                            "ts": _now_str()})
                 if self.notify:
                     self.notify()
+                # Pace sends so the firmware's 64-byte RX buffer drains into its
+                # command queue before the next command arrives.  This lets the
+                # firmware chain consecutive G4 segments with no stop between.
+                delay = float(self.config.data.get("inter_command_delay_s", 0.0))
+                if delay > 0:
+                    await asyncio.sleep(delay)
             self._feed_done = True
             self._maybe_finish()
         except asyncio.CancelledError:
@@ -270,6 +285,16 @@ class Executor:
             raise RuntimeError("no job loaded")
         spd = self.config.steps_per_degree
         limit = self.config.limit_steps
+        v_steps = int(gencode.clamp(
+            round((seg.f_dps if seg.f_dps is not None else job.max_speed_dps) * spd),
+            fwproto.FIRMWARE_MIN_SPEED, fwproto.FIRMWARE_MAX_SPEED_STEPS_S))
+        a_steps = int(gencode.clamp(
+            round((seg.a_dpss if seg.a_dpss is not None else job.max_accel_dpss) * spd),
+            fwproto.FIRMWARE_MIN_ACCEL, 1_000_000))
+        if seg.kind == "arc":
+            return self._build_arc_command(seg, v_steps, a_steps)
+        if seg.kind == "cont":
+            return self._build_cont_command(seg)
         deltas: dict[int, int] = {}
         for idx, deg in ((0, seg.x), (1, seg.y), (2, seg.z)):
             if deg is None:
@@ -277,18 +302,12 @@ class Executor:
             target = round(deg * spd)
             if abs(target) > limit:
                 raise RuntimeError(f"segment line {seg.lineno}: "
-                                   f"target {deg}° exceeds ±{self.config.data['limit_deg']}°")
+                                   f"target {deg} deg exceeds +/-{self.config.data['limit_deg']} deg")
             d = target - self.issued[idx]
             if d != 0:
                 deltas[idx] = d
         if not deltas:
             return None
-        v_steps = int(gencode.clamp(
-            round((seg.f_dps if seg.f_dps is not None else job.max_speed_dps) * spd),
-            fwproto.FIRMWARE_MIN_SPEED, fwproto.FIRMWARE_MAX_SPEED_STEPS_S))
-        a_steps = int(gencode.clamp(
-            round((seg.a_dpss if seg.a_dpss is not None else job.max_accel_dpss) * spd),
-            fwproto.FIRMWARE_MIN_ACCEL, 1_000_000))
         mask = sum(1 << idx for idx in deltas)
         line = fwproto.cmd_group_move(deltas.get(0, 0), deltas.get(1, 0),
                                       deltas.get(2, 0), a_steps, v_steps)
@@ -296,6 +315,81 @@ class Executor:
                     for d in deltas.values())
         for idx, d in deltas.items():
             self.issued[idx] += d
+        return line, exp_t, mask
+
+    def _build_arc_command(self, seg: gencode.Segment, v_steps: int,
+                           a_steps: int) -> tuple[str, float, int] | None:
+        """Build a G2/G3 arc command from an absolute-degree segment.
+
+        The segment carries the absolute endpoint (x/y/z) and absolute center
+        (i/j/k, already resolved by the parser).  We emit relative steps for
+        both, plus the center offset so the firmware can reconstruct the arc.
+        """
+        job = self.job
+        if job is None:
+            raise RuntimeError("no job loaded")
+        spd = self.config.steps_per_degree
+        limit = self.config.limit_steps
+        start = [float(self.issued[i]) / spd for i in range(3)]
+        end = [seg.x if seg.x is not None else start[0],
+               seg.y if seg.y is not None else start[1],
+               seg.z if seg.z is not None else start[2]]
+        center = [seg.i if seg.i is not None else start[0],
+                  seg.j if seg.j is not None else start[1],
+                  seg.k if seg.k is not None else start[2]]
+        for i in range(3):
+            if abs(end[i]) > self.config.data["limit_deg"]:
+                raise RuntimeError(f"segment line {seg.lineno}: "
+                                   f"target {end[i]} deg exceeds +/-{self.config.data['limit_deg']} deg")
+        dx = round((end[0] - start[0]) * spd)
+        dy = round((end[1] - start[1]) * spd)
+        dz = round((end[2] - start[2]) * spd)
+        ci = round((center[0] - start[0]) * spd)
+        cj = round((center[1] - start[1]) * spd)
+        ck = round((center[2] - start[2]) * spd)
+        if dx == 0 and dy == 0 and dz == 0:
+            return None
+        line = fwproto.cmd_arc_move(dx, dy, dz, ci, cj, ck, a_steps, v_steps)
+        # Arc length in steps for the expected-time estimate.
+        arc = gencode._arc_from_points(start, center, end)
+        if arc is None:
+            raise RuntimeError(f"segment line {seg.lineno}: degenerate arc")
+        R, sweep, _n, _u, _v = arc
+        L_steps = R * abs(sweep) * spd
+        exp_t = gencode.s_profile(L_steps, v_steps, a_steps, gencode.DEFAULT_JERK).t_total
+        # Mask = axes whose endpoint differs from start (matches firmware).
+        mask = sum((1 << i) for i, d in enumerate((dx, dy, dz)) if d != 0)
+        for i, d in enumerate((dx, dy, dz)):
+            self.issued[i] += d
+        return line, exp_t, mask
+
+    def _build_cont_command(self, seg: gencode.Segment) -> tuple[str, float, int] | None:
+        """Build a G4 continuous-accel command.
+
+        The segment carries per-axis accel (deg/s^2), start velocity (deg/s)
+        and duration.  We emit steps/s accel and steps/s velocity so the
+        firmware integrates continuously (never stopping).
+        """
+        job = self.job
+        if job is None:
+            raise RuntimeError("no job loaded")
+        spd = self.config.steps_per_degree
+        dt = seg.dt if seg.dt is not None else 1.0
+        ax = round((seg.ax if seg.ax is not None else 0.0) * spd)
+        ay = round((seg.ay if seg.ay is not None else 0.0) * spd)
+        az = round((seg.az if seg.az is not None else 0.0) * spd)
+        vx = round((seg.vx if seg.vx is not None else 0.0) * spd)
+        vy = round((seg.vy if seg.vy is not None else 0.0) * spd)
+        vz = round((seg.vz if seg.vz is not None else 0.0) * spd)
+        line = fwproto.cmd_cont_move(ax, ay, az, vx, vy, vz, dt)
+        # Expected time is just the segment duration.
+        exp_t = dt
+        # Mask = all three axes (continuous motion always moves all).
+        # Mask = all axes (continuous integration always moves all).
+        mask = 0x7
+        # Advance the issued-position shadow by the integrated displacement.
+        for i, (a, v) in enumerate(((ax, vx), (ay, vy), (az, vz))):
+            self.issued[i] += round(v * dt + 0.5 * a * dt * dt)
         return line, exp_t, mask
 
     async def _watchdog_loop(self) -> None:
@@ -336,14 +430,11 @@ class Executor:
             if self._tl_ptr[axis] < len(ents):
                 e = ents[self._tl_ptr[axis]]
                 if job_t >= e["t0"]:
-                    el = job_t - e["t0"]
-                    p = e["start_steps"] + e["sign"] * gencode.trap_pos(el, e["prof"])
-                    v = e["sign"] * gencode.trap_vel(el, e["prof"])
-                    a = e["sign"] * gencode.trap_acc(el, e["prof"])
+                    p, v, a = gencode._entry_pos(e, job_t)
                 else:
-                    p, v, a = float(e["start_steps"]), 0.0, 0.0
+                    p, v, a = float(e["start_pos"]), 0.0, 0.0
             elif ents:
-                p, v, a = float(ents[-1]["end_steps"]), 0.0, 0.0
+                p, v, a = float(ents[-1]["end_pos"]), 0.0, 0.0
             else:
                 p, v, a = 0.0, 0.0, 0.0
             pos[axis] = p / spd

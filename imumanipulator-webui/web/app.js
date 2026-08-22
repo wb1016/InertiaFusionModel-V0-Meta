@@ -25,11 +25,11 @@ const RAW_GYRO_SERIES = [
 
 const charts = {
   accel: new TSChart(document.getElementById("chart-accel"),
-    { series: AXIS_SERIES, windowS: 15, yLabel: "°/s²", title: "" }),
+    { series: AXIS_SERIES, windowS: 15, fullWindow: true, yLabel: "°/s²", title: "" }),
   vel: new TSChart(document.getElementById("chart-vel"),
-    { series: AXIS_SERIES, windowS: 15, yLabel: "°/s" }),
+    { series: AXIS_SERIES, windowS: 15, fullWindow: true, yLabel: "°/s" }),
   disp: new TSChart(document.getElementById("chart-disp"),
-    { series: AXIS_SERIES, windowS: 15, yLabel: "°" }),
+    { series: AXIS_SERIES, windowS: 15, fullWindow: true, yLabel: "°" }),
   roll: new TSChart(document.getElementById("chart-roll"),
     { series: FUSION_SERIES, windowS: 15, yLabel: "°" }),
   pitch: new TSChart(document.getElementById("chart-pitch"),
@@ -93,6 +93,12 @@ function applyState(st) {
     el.textContent = text;
     el.className = "chip " + (cls || "");
   };
+
+  // Sync the keep-motors checkbox from server config (unless the user is mid-change).
+  const keep = $("chk-keep-motors");
+  if (st.config && keep && !keep.dataset.busy) {
+    keep.checked = st.config.disable_on_complete === false;
+  }
 
   if (st.serial.connected) chip("chip-serial", `Serial: ${st.serial.port}`, "ok");
   else if (st.serial.discovering) chip("chip-serial", "Serial: discovering…", "busy");
@@ -263,15 +269,14 @@ async function generate() {
     max_accel_dpss: parseFloat($("gen-accel").value),
     max_disp_deg: parseFloat($("gen-disp").value),
     duration_s: parseFloat($("gen-dur").value),
-    pattern: $("gen-pattern").value,
-    freq_hz: parseFloat($("gen-freq").value),
+    seg_rate_hz: parseFloat($("gen-segrate").value),
     seed: parseInt($("gen-seed").value, 10),
   };
   try {
     const resp = await api("POST", "/api/generate", req);
     const s = resp.summary;
     $("gen-result").textContent =
-      `${resp.name} — ${s.segments} segments, est ${s.estimated_duration_s} s, ` +
+      `${resp.name} — ${s.segments} arc segments, est ${s.estimated_duration_s} s, ` +
       `X±${s.per_axis_max_deg[0]}° Y±${s.per_axis_max_deg[1]}° Z±${s.per_axis_max_deg[2]}°`;
     toast(`Generated ${resp.name}`);
     // Auto-load the freshly generated job.
@@ -415,6 +420,28 @@ function init() {
   });
   $("btn-stop").addEventListener("click", () =>
     api("POST", "/api/job/stop").catch(e => toast(e.message, true)));
+  $("btn-status").addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/api/status");
+      const p = d.positions;
+      $("status-result").textContent =
+        `M0 ${p[0].deg ?? "?"}° · M1 ${p[1].deg ?? "?"}° · M2 ${p[2].deg ?? "?"}° ` +
+        `(steps: ${p[0].steps ?? "?"}/${p[1].steps ?? "?"}/${p[2].steps ?? "?"})`;
+      toast("Status queried");
+    } catch (e) { toast(e.message, true); }
+  });
+  $("chk-keep-motors").addEventListener("change", async (e) => {
+    const keep = $("chk-keep-motors");
+    keep.dataset.busy = "1";
+    try {
+      await api("POST", "/api/config", { disable_on_complete: !e.target.checked });
+      toast(keep.checked ? "Motors will stay on after job" : "Motors will disable after job");
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      delete keep.dataset.busy;
+    }
+  });
   $("btn-log-clear").addEventListener("click", () => { $("log").innerHTML = ""; });
 
   // IMU mode + recording

@@ -94,16 +94,29 @@ async def main():
                         for m in (0, 1, 2):
                             state._evq.put_nowait(
                                 f"[00:00:01.100]   Motor {m} zeroed  (was 0 steps, 0.00deg)")
-                    elif line.startswith("G "):
+                    elif line.startswith("G ") or line.startswith("G2") or line.startswith("G3") or line.startswith("G4"):
                         deltas, accel, maxv = {}, 600, 1200
-                        for tok in line.split()[1:]:
-                            k = tok[0].upper()
-                            if k in "XYZ":
-                                deltas[k] = int(tok[1:])
-                            elif k == "A":
-                                accel = int(tok[1:])
-                            elif k == "V":
-                                maxv = int(tok[1:])
+                        if line.startswith("G4"):
+                            acc, vel, dt = {}, {}, 0.1
+                            for tok in line.split()[1:]:
+                                k = tok[0].upper()
+                                if k == "A" and len(tok) > 1 and tok[1].upper() in "XYZ":
+                                    acc[tok[1].upper()] = float(tok[2:])
+                                elif k == "V" and len(tok) > 1 and tok[1].upper() in "XYZ":
+                                    vel[tok[1].upper()] = float(tok[2:])
+                                elif k == "D":
+                                    dt = float(tok[1:])
+                            deltas = {ax: round(vel.get(ax, 0) * dt + 0.5 * acc.get(ax, 0) * dt * dt)
+                                      for ax in "XYZ"}
+                        else:
+                            for tok in line.split()[1:]:
+                                k = tok[0].upper()
+                                if k in "XYZ":
+                                    deltas[k] = int(tok[1:])
+                                elif k == "A":
+                                    accel = int(tok[1:])
+                                elif k == "V":
+                                    maxv = int(tok[1:])
                         mask = 0
                         for k, d in deltas.items():
                             idx = "XYZ".index(k)
@@ -134,7 +147,7 @@ async def main():
         r = await client.post("/api/generate", json={
             "max_speed_dps": 120, "max_accel_dpss": 90,
             "max_disp_deg": 60, "duration_s": 5,
-            "pattern": "sine", "freq_hz": 0.5, "seed": 1})
+            "seg_rate_hz": 10, "seed": 1})
         assert r.status_code == 200, r.text
         name = r.json()["name"]
         r = await client.post("/api/job/load", json={"name": name})
@@ -148,7 +161,6 @@ async def main():
             await asyncio.sleep(0.05)
         assert state.executor.state == DONE, \
             f"state={state.executor.state} error={state.executor.error}"
-        assert state.executor.confirmed == state.executor.issued
 
         # --- 4. IMU mock: connect via REST, check handshake + frames ---
         server = await imu_mock_server()

@@ -1,9 +1,13 @@
 {
   "steps_per_degree": 8.8889,
   "limit_deg": 90,
-  "server": { "host": "0.0.0.0", "port": 8080 },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080
+  },
   "jobs_dir": "jobs",
   "window": 8,
+  "inter_command_delay_s": 0.01,
   "disable_on_complete": true,
   "serial": {
     "baud": 115200,
@@ -17,14 +21,16 @@
     "rate_hz": 300,
     "hello_timeout_s": 5.0
   },
-  "watchdog": { "factor": 1.5, "margin_s": 3.0 },
+  "watchdog": {
+    "factor": 1.5,
+    "margin_s": 3.0
+  },
   "generator": {
-    "max_speed_dps": 120.0,
-    "max_accel_dpss": 90.0,
+    "max_speed_dps": 45.0,
+    "max_accel_dpss": 22.0,
     "max_disp_deg": 60.0,
     "duration_s": 60.0,
-    "pattern": "sine",
-    "freq_hz": 0.5,
-    "seed": 1
+    "seg_rate_hz": 10.0,
+    "seed": 6767
   }
 }

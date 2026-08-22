@@ -45,9 +45,12 @@ class GenerateReq(BaseModel):
     max_accel_dpss: float = 90.0
     max_disp_deg: float = 60.0
     duration_s: float = 60.0
-    pattern: str = "sine"
-    freq_hz: float = 0.5
+    seg_rate_hz: float = 0.5
     seed: int = 1
+
+
+class ConfigReq(BaseModel):
+    disable_on_complete: bool | None = None
 
 
 class JobLoadReq(BaseModel):
@@ -96,6 +99,9 @@ class AppState:
         self._status_seen = False
         self._zero_enabled: set[int] = set()
         self._zero_zeroed: set[int] = set()
+        self._last_positions: list[dict[str, Any]] = []   # from last '?' query
+        self._polling_status = False
+        self._poll_results: dict[int, dict[str, Any]] = {}
         self._log_buf: list[dict[str, Any]] = []
         self._log_buf_max = 400
 
@@ -162,6 +168,11 @@ class AppState:
             self._zero_enabled.add(ev["motor"])
         elif t == "motor_zeroed":
             self._zero_zeroed.add(ev["motor"])
+        elif t == "motor_state" and self._polling_status:
+            self._poll_results[ev["motor"]] = {
+                "steps": ev["pos_steps"], "deg": ev["pos_deg"],
+                "moving": ev["moving"],
+            }
 
     async def _handle_link_lost(self) -> None:
         if not self.serial_connected:
@@ -254,6 +265,30 @@ class AppState:
     #  Zero workflow: enable all steppers, then Z*
     # ----------------------------------------------------------------
 
+    async def query_status(self) -> dict[str, Any]:
+        """Send `?` to the firmware and return each motor's reported position.
+
+        The `?` reply is a STATUS block of `M<n>: ... pos=<steps> steps
+        (x.xxdeg)` lines.  We capture those `motor_state` events that arrive
+        right after the query.
+        """
+        if not self.serial_connected or not self.link:
+            raise HTTPException(409, "serial not connected")
+        self._polling_status = True
+        self._poll_results = {}
+        link = self.link
+        try:
+            await asyncio.to_thread(link.write, "?")
+            deadline = time.monotonic() + 1.5
+            while len(self._poll_results) < 3 and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+        finally:
+            self._polling_status = False
+        # order by motor index
+        return {"positions": [self._poll_results.get(i, {"steps": None, "deg": None,
+                                                         "moving": None})
+                               for i in range(3)]}
+
     async def do_zero(self) -> None:
         if not self.serial_connected or not self.link:
             raise HTTPException(409, "serial not connected")
@@ -292,30 +327,39 @@ class AppState:
 
     def generate_job(self, req: GenerateReq) -> dict[str, Any]:
         cfg = self.config
-        if req.pattern not in ("sine", "step"):
-            raise HTTPException(422, f"unknown pattern {req.pattern!r}")
         if not (1.0 <= req.max_speed_dps <= 750.0):
-            raise HTTPException(422, "max_speed_dps must be within 1..750 °/s")
+            raise HTTPException(422, "max_speed_dps must be within 1..750 deg/s")
         if not (1.0 <= req.max_accel_dpss <= 10000.0):
-            raise HTTPException(422, "max_accel_dpss must be within 1..10000 °/s²")
+            raise HTTPException(422, "max_accel_dpss must be within 1..10000 deg/s^2")
         if not (1.0 <= req.max_disp_deg <= cfg.data["limit_deg"]):
             raise HTTPException(422,
-                                f"max_disp_deg must be within 1..{cfg.data['limit_deg']}°")
+                                f"max_disp_deg must be within 1..{cfg.data['limit_deg']} deg")
         if not (1.0 <= req.duration_s <= 86400.0):
             raise HTTPException(422, "duration_s must be within 1..86400 s")
-        if req.pattern == "sine" and not (0.01 <= req.freq_hz <= 5.0):
-            raise HTTPException(422, "freq_hz must be within 0.01..5 Hz")
+        if not (0.01 <= req.seg_rate_hz <= 10.0):
+            raise HTTPException(422, "seg_rate_hz must be within 0.01..10 Hz")
         params = gencode.GenParams(max_speed_dps=req.max_speed_dps,
                                    max_accel_dpss=req.max_accel_dpss,
                                    max_disp_deg=req.max_disp_deg,
                                    duration_s=req.duration_s,
-                                   pattern=req.pattern, freq_hz=req.freq_hz,
+                                   seg_rate_hz=req.seg_rate_hz,
                                    seed=req.seed)
         try:
             text, summary = gencode.generate(params, cfg.steps_per_degree,
                                              cfg.data["limit_deg"])
         except ValueError as e:
             raise HTTPException(422, str(e))
+        jobs_dir = cfg.jobs_dir
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        name = f"job_{time.strftime('%Y%m%d_%H%M%S')}.gcode"
+        path = jobs_dir / name
+        path.write_text(text, encoding="utf-8")
+        sim = gencode.simulate(gencode.parse_gcode(text, name),
+                               cfg.steps_per_degree, cfg.data["limit_deg"])
+        self._log({"type": "cmd",
+                   "raw": (f"generated {name}: {summary['segments']} arc segments, "
+                           f"est {summary['estimated_duration_s']} s")})
+        return {"name": name, "summary": summary, "sim": _sim_public(sim)}
         jobs_dir = cfg.jobs_dir
         jobs_dir.mkdir(parents=True, exist_ok=True)
         name = f"job_{time.strftime('%Y%m%d_%H%M%S')}.gcode"
@@ -445,6 +489,13 @@ class AppState:
     def broadcast_state(self) -> None:
         self.hub.broadcast("state", self.state_snapshot())
 
+    def update_config(self, req: ConfigReq) -> dict[str, Any]:
+        if req.disable_on_complete is not None:
+            self.config.data["disable_on_complete"] = req.disable_on_complete
+        self.config.save()
+        self.broadcast_state()
+        return {"disable_on_complete": self.config.data["disable_on_complete"]}
+
     def state_snapshot(self) -> dict[str, Any]:
         ex = self.executor
         if ex.state == exec_mod.RUNNING:
@@ -474,6 +525,7 @@ class AppState:
             "config": {
                 "steps_per_degree": self.config.steps_per_degree,
                 "limit_deg": self.config.data["limit_deg"],
+                "disable_on_complete": self.config.data.get("disable_on_complete", True),
                 "generator": self.config.data["generator"],
             },
         }
@@ -523,6 +575,15 @@ def create_app(state: AppState) -> FastAPI:
     async def api_disconnect():
         await state.serial_disconnect()
         return {"connected": False}
+
+    @app.get("/api/status")
+    async def api_status():
+        """Query the firmware for each motor's actual reported position."""
+        return await state.query_status()
+
+    @app.post("/api/config")
+    async def api_config(req: ConfigReq):
+        return state.update_config(req)
 
     # ---- zero ----
     @app.post("/api/zero")

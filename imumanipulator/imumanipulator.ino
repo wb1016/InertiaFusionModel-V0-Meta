@@ -29,7 +29,7 @@
 #define STEPS_PER_DEGREE       8.8889f
 
 // Maximum angular travel from home in each direction (degrees)
-#define MAX_ANGLE_DEG          180
+#define MAX_ANGLE_DEG          90
 
 // Derived: max steps in each direction from home position
 #define MAX_STEPS_FROM_HOME    ((int32_t)(MAX_ANGLE_DEG * STEPS_PER_DEGREE))
@@ -116,6 +116,43 @@ typedef struct {
 static MoveState mv[3];                 // one per motor
 static uint32_t  lastStepUs[3];        // micros() at last step pulse, per motor
 
+// Coordinated arc move (G2/G3).  All three axes are driven together along a
+// circular arc in joint space at a single S-curve (jerk-limited) feedrate.
+typedef struct {
+  bool     active;
+  float    center[3];   // arc center (steps)
+  float    u[3], v[3];  // orthonormal basis of the arc plane (unit)
+  float    R;           // radius (steps)
+  float    alpha;       // start angle in the (u,v) plane (rad)
+  float    sign;        // +1 (CCW) / -1 (CW)
+  float    L;           // path length (steps)
+  float    s;           // current path position (steps)
+  float    feed;        // current feedrate (steps/s)
+  float    V, A, J;     // profile: target speed, accel, jerk
+  float    tAcc, tCruise;  // S-curve phase durations (s)
+  float    t;           // time into the move (s)
+  uint32_t stepDelayUs;
+  uint32_t lastStepUs;
+} ArcMove;
+
+static ArcMove arc;
+
+// Continuous-accel move (G4).  All axes integrate at constant accel for a
+// fixed duration, then the next segment continues from the resulting velocity
+// (no stop between segments).
+typedef struct {
+  bool     active;
+  float    acc[3];    // accel (steps/s^2)
+  float    vel[3];    // current velocity (steps/s)
+  float    frac[3];   // fractional-step accumulator (for DDA stepping)
+  float    dt;        // remaining duration (s)
+  float    t;         // elapsed (s)
+  uint32_t stepDelayUs;
+  uint32_t lastStepUs;
+} ContMove;
+
+static ContMove cont;
+
 // Group-move coordination
 static bool    groupMoveActive   = false;
 static uint8_t groupStartedMask  = 0;    // bitmask: motors started in this group
@@ -156,10 +193,46 @@ static void printAngle(int32_t steps);
 static bool queuePush(const char *cmd);
 static bool queuePop(char *out, uint8_t maxLen);
 
+// Coordinated arc engine
+static bool arcMoveStart(int32_t dx, int32_t dy, int32_t dz,
+                         int32_t cx, int32_t cy, int32_t cz,
+                         uint32_t accel, uint32_t maxSpeed);
+static void arcStep();
+static void arcFinish();
+static void arcAbort();
+
+// Continuous-accel engine
+static bool contMoveStart(float ax, float ay, float az,
+                          float vx, float vy, float vz, float dt);
+static void contStep();
+static void contFinish();
+static void contAbort();
+
 // Utility: read motor pin from PROGMEM
 static inline uint8_t motorStepPin(uint8_t m) { return pgm_read_byte(&MOTOR_PINS[m].step);   }
 static inline uint8_t motorDirPin(uint8_t m)  { return pgm_read_byte(&MOTOR_PINS[m].dir);    }
 static inline uint8_t motorEnaPin(uint8_t m)  { return pgm_read_byte(&MOTOR_PINS[m].enable); }
+
+// Parse a signed float from `*p`, advancing p past the number.  Returns 0 on
+// no-parse (caller checks whether p advanced).
+static float parseFloat(const char **p) {
+  const char *s = *p;
+  while (*s == ' ' || *s == '\t') s++;
+  bool neg = false;
+  if (*s == '-') { neg = true; s++; }
+  else if (*s == '+') s++;
+  float val = 0.0f;
+  bool any = false;
+  while (*s >= '0' && *s <= '9') { val = val * 10.0f + (*s - '0'); s++; any = true; }
+  if (*s == '.') {
+    s++;
+    float frac = 0.1f;
+    while (*s >= '0' && *s <= '9') { val += (*s - '0') * frac; frac *= 0.1f; s++; any = true; }
+  }
+  if (!any) return 0.0f;
+  *p = s;
+  return neg ? -val : val;
+}
 
 // ---------------------------------------------------------------------------
 //  SETUP
@@ -246,7 +319,21 @@ void loop() {
     }
   }
 
-  // ---- 3. Step all active motors (non-blocking, independent per motor) ----
+  // ---- 3. Step active motors (non-blocking) + coordinated motion ----------
+  if (cont.active && !estopActive) {
+    uint32_t now = micros();
+    if ((now - cont.lastStepUs) >= cont.stepDelayUs) {
+      contStep();
+      cont.lastStepUs = now;
+    }
+  }
+  if (arc.active && !estopActive) {
+    uint32_t now = micros();
+    if ((now - arc.lastStepUs) >= arc.stepDelayUs) {
+      arcStep();
+      arc.lastStepUs = now;
+    }
+  }
   for (uint8_t i = 0; i < 3; i++) {
     if (mv[i].active && !estopActive) {
       uint32_t now = micros();
@@ -270,6 +357,8 @@ void isrEstop() {
     motorEnabled[i] = false;
   }
 
+  arcAbort();
+  contAbort();
   abortAllMoves();
   clearQueue();
 }
@@ -314,6 +403,136 @@ static void processCommand(const char *cmd) {
       return;
     }
     printReport(F("ERROR: Z requires motor 0,1,2 or *"));
+    return;
+  }
+
+  // --- Continuous-accel move  "G4 AX<st/s2> AY<st/s2> AZ<st/s2> VX<st/s> VY<st/s> VZ<st/s> D<s>" ---
+  if ((*cmd == 'G' || *cmd == 'g') && cmd[1] == '4') {
+    cmd += 2;
+    float ax = 0, ay = 0, az = 0;
+    float vx = 0, vy = 0, vz = 0;
+    float dt = 1.0f;
+    bool hasAcc = false;
+
+    while (*cmd) {
+      while (*cmd == ' ' || *cmd == '\t') cmd++;
+      if (*cmd == '\0') break;
+      char axis = *cmd | 0x20;
+      cmd++;
+      char *end;
+      if (axis == 'a') {
+        char sub = *cmd | 0x20;
+        if (sub == 'x' || sub == 'y' || sub == 'z') {
+          cmd++;
+          const char *cp = cmd;
+          float val = parseFloat(&cp);
+          if (cp == cmd) { printReport(F("ERROR: G4 bad accel")); return; }
+          cmd = cp;
+          if (sub == 'x') ax = val; else if (sub == 'y') ay = val; else az = val;
+          hasAcc = true;
+        } else {
+          printReport(F("ERROR: G4 expected AX/AY/AZ")); return;
+        }
+      } else if (axis == 'v') {
+        char sub = *cmd | 0x20;
+        if (sub == 'x' || sub == 'y' || sub == 'z') {
+          cmd++;
+          const char *cp = cmd;
+          float val = parseFloat(&cp);
+          if (cp == cmd) { printReport(F("ERROR: G4 bad velocity")); return; }
+          cmd = cp;
+          if (sub == 'x') vx = val; else if (sub == 'y') vy = val; else vz = val;
+        } else {
+          printReport(F("ERROR: G4 expected VX/VY/VZ")); return;
+        }
+      } else if (axis == 'd') {
+        const char *cp = cmd;
+        dt = parseFloat(&cp);
+        if (cp == cmd) { printReport(F("ERROR: G4 bad duration")); return; }
+        cmd = cp;
+      } else {
+        printReport(F("ERROR: G4 unknown parameter"));
+        return;
+      }
+    }
+    if (!hasAcc) {
+      printReport(F("ERROR: G4 requires AX/AY/AZ"));
+      return;
+    }
+    if (dt <= 0.0f) dt = 0.1f;
+
+    if (!contMoveStart(ax, ay, az, vx, vy, vz, dt)) {
+      printReport(F("ERROR: G4 rejected"));
+      return;
+    }
+    return;
+  }
+
+  // --- Coordinated arc move  "G2/G3 X<st> Y<st> Z<st> I<st> J<st> K<st> A<accel> V<max>" ---
+  if ((*cmd == 'G' || *cmd == 'g') && (cmd[1] == '2' || cmd[1] == '3')) {
+    cmd += 2;
+    int32_t xSteps = 0, ySteps = 0, zSteps = 0;
+    int32_t cx = 0, cy = 0, cz = 0;
+    bool hasX = false, hasY = false, hasZ = false;
+    bool hasC = false;
+    uint32_t accel = DEFAULT_ACCEL;
+    uint32_t maxSpeed = DEFAULT_MAX_SPEED;
+
+    while (*cmd) {
+      while (*cmd == ' ' || *cmd == '\t') cmd++;
+      if (*cmd == '\0') break;
+      char axis = *cmd | 0x20;
+      cmd++;
+      char *end;
+      if (axis == 'x' || axis == 'y' || axis == 'z') {
+        int32_t val = (int32_t)strtol(cmd, &end, 10);
+        if (end == cmd) { printReport(F("ERROR: G2 missing value")); return; }
+        cmd = end;
+        if (axis == 'x') { xSteps = val; hasX = true; }
+        else if (axis == 'y') { ySteps = val; hasY = true; }
+        else { zSteps = val; hasZ = true; }
+      } else if (axis == 'i' || axis == 'j' || axis == 'k') {
+        int32_t val = (int32_t)strtol(cmd, &end, 10);
+        if (end == cmd) { printReport(F("ERROR: G2 missing center")); return; }
+        cmd = end;
+        if (axis == 'i') cx = val;
+        else if (axis == 'j') cy = val;
+        else cz = val;
+        hasC = true;
+      } else if (axis == 'a') {
+        accel = (uint32_t)strtoul(cmd, &end, 10);
+        if (end == cmd) accel = DEFAULT_ACCEL; else cmd = end;
+        if (accel < 10) accel = 10;
+      } else if (axis == 'v') {
+        maxSpeed = (uint32_t)strtoul(cmd, &end, 10);
+        if (end == cmd) maxSpeed = DEFAULT_MAX_SPEED; else cmd = end;
+        if (maxSpeed < 10) maxSpeed = 10;
+      } else {
+        printReport(F("ERROR: G2 unknown parameter"));
+        return;
+      }
+    }
+
+    if (!hasX && !hasY && !hasZ) {
+      printReport(F("ERROR: G2 requires at least one axis"));
+      return;
+    }
+    if (!hasC) {
+      printReport(F("ERROR: G2 requires I/J/K center"));
+      return;
+    }
+
+    if (!arcMoveStart(xSteps, ySteps, zSteps, cx, cy, cz, accel, maxSpeed)) {
+      printReport(F("ERROR: G2 arc rejected"));
+      return;
+    }
+
+    printTimestamp();
+    Serial.print(F("  GROUP-START  mask=0x"));
+    uint8_t mask = (hasX ? 1 : 0) | (hasY ? 2 : 0) | (hasZ ? 4 : 0);
+    Serial.print(mask, HEX);
+    Serial.print(F("  accel="));  Serial.print(accel);
+    Serial.print(F("  max="));    Serial.println(maxSpeed);
     return;
   }
 
@@ -483,7 +702,7 @@ static void disableMotor(uint8_t m) {
 }
 
 static void zeroMotor(uint8_t m) {
-  if (mv[m].active) {
+  if (mv[m].active || arc.active || cont.active) {
     printReport(F("ERROR: cannot zero while motor is moving"));
     return;
   }
@@ -516,6 +735,8 @@ static void emergencyStop() {
 
 static void abortAllMoves() {
   for (uint8_t i = 0; i < 3; i++) mv[i].active = false;
+  arc.active = false;
+  cont.active = false;
   groupMoveActive  = false;
   groupStartedMask = 0;
   groupDoneMask    = 0;
@@ -595,6 +816,320 @@ static bool motorMoveStart(uint8_t m, int32_t steps, uint32_t accel, uint32_t ma
   Serial.print(F(" steps  ("));  printAngle(target); Serial.println(')');
 
   return true;
+}
+
+// ---------------------------------------------------------------------------
+//  COORDINATED ARC ENGINE  (G2/G3, S-curve feedrate, DDA stepping)
+// ---------------------------------------------------------------------------
+
+// S-curve distance to accelerate from rest to speed V (steps/s).
+static float sAccelDist(float V, float A, float J) {
+  float Tj = A / J;
+  float v1 = A * A / (2.0f * J);
+  float d1 = A * A * A / (6.0f * J * J);
+  if (V <= v1) {
+    float t = sqrtf(2.0f * V / J);
+    return (1.0f / 6.0f) * J * t * t * t;
+  }
+  if (V <= A * A / J) {
+    float t = (V - v1) / A;
+    return d1 + v1 * t + 0.5f * A * t * t;
+  }
+  float Tc = (V - A * A / J) / A;
+  float v2 = v1 + A * Tc;
+  float s2 = d1 + v1 * Tc + 0.5f * A * Tc * Tc;
+  float s3 = s2 + v2 * Tj + 0.5f * A * Tj * Tj - (1.0f / 6.0f) * J * Tj * Tj * Tj;
+  return s3;
+}
+
+// S-curve time to accelerate from rest to speed V.
+static float sAccelTime(float V, float A, float J) {
+  float Tj = A / J;
+  float v1 = A * A / (2.0f * J);
+  if (V <= v1) return sqrtf(2.0f * V / J);
+  if (V <= A * A / J) return Tj + (V - v1) / A;
+  return 2.0f * Tj + (V - A * A / J) / A;
+}
+
+// Feedrate at time t into the S-curve (0..tAcc).
+static float sVelAt(float t, float V, float A, float J) {
+  float Tj = A / J;
+  float v1 = A * A / (2.0f * J);
+  if (V <= v1) {
+    float tt = sqrtf(2.0f * V / J);
+    if (t >= tt) return V;
+    return 0.5f * J * t * t;
+  }
+  if (V <= A * A / J) {
+    float t1 = (V - v1) / A;
+    if (t <= Tj) return 0.5f * J * t * t;
+    if (t <= Tj + t1) return v1 + A * (t - Tj);
+    return V;
+  }
+  float Tc = (V - A * A / J) / A;
+  if (t <= Tj) return 0.5f * J * t * t;
+  if (t <= Tj + Tc) return v1 + A * (t - Tj);
+  float dt = t - (Tj + Tc);
+  return v1 + A * Tc + A * dt - 0.5f * J * dt * dt;
+}
+
+static bool arcMoveStart(int32_t dx, int32_t dy, int32_t dz,
+                         int32_t cx, int32_t cy, int32_t cz,
+                         uint32_t accel, uint32_t maxSpeed) {
+  // Start position (steps).
+  float p0[3] = { (float)motorPosition[0], (float)motorPosition[1],
+                  (float)motorPosition[2] };
+  float center[3] = { p0[0] + cx, p0[1] + cy, p0[2] + cz };
+  float end[3] = { p0[0] + dx, p0[1] + dy, p0[2] + dz };
+
+  // Radius vector from center to start.
+  float r0[3] = { p0[0] - center[0], p0[1] - center[1], p0[2] - center[2] };
+  float R = sqrtf(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+  if (R < 1.0f) return false;  // degenerate
+
+  // Rotation axis n = r0 x r1.
+  float r1[3] = { end[0] - center[0], end[1] - center[1], end[2] - center[2] };
+  float n[3] = { r0[1] * r1[2] - r0[2] * r1[1],
+                 r0[2] * r1[0] - r0[0] * r1[2],
+                 r0[0] * r1[1] - r0[1] * r1[0] };
+  float nn = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+  if (nn < 1.0f) return false;  // collinear
+
+  // Orthonormal basis (u,v) in the arc plane.
+  float u[3] = { r0[0] / R, r0[1] / R, r0[2] / R };
+  float v[3] = { n[1] * u[2] - n[2] * u[1],
+                 n[2] * u[0] - n[0] * u[2],
+                 n[0] * u[1] - n[1] * u[0] };
+  float vn = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  if (vn < 1.0f) return false;
+  for (uint8_t i = 0; i < 3; i++) v[i] /= vn;
+
+  // Sweep angle (signed).
+  float cosPhi = (r1[0] * r0[0] + r1[1] * r0[1] + r1[2] * r0[2]) / (R * R);
+  float sinPhi = (r1[0] * v[0] + r1[1] * v[1] + r1[2] * v[2]) / R;
+  float sweep = atan2f(sinPhi, cosPhi);
+  if (fabsf(sweep) < 1e-4f) return false;
+
+  // Path length and S-curve profile.
+  float L = R * fabsf(sweep);
+  float V = (float)maxSpeed;
+  float A = (float)accel;
+  float J = 200000.0f;  // steps/s^3
+  float dV = sAccelDist(V, A, J);
+  float tAcc, tCruise;
+  if (2.0f * dV <= L) {
+    tAcc = sAccelTime(V, A, J);
+    tCruise = (L - 2.0f * dV) / V;
+  } else {
+    // Peak speed limited by the short arc.
+    float lo = 0.0f, hi = V;
+    for (uint8_t it = 0; it < 40; it++) {
+      float mid = 0.5f * (lo + hi);
+      if (2.0f * sAccelDist(mid, A, J) < L) lo = mid; else hi = mid;
+    }
+    V = 0.5f * (lo + hi);
+    tAcc = sAccelTime(V, A, J);
+    tCruise = 0.0f;
+  }
+
+  arc.active = true;
+  for (uint8_t i = 0; i < 3; i++) {
+    arc.center[i] = center[i];
+    arc.u[i] = u[i];
+    arc.v[i] = v[i];
+  }
+  arc.R = R;
+  arc.alpha = atan2f(r0[0] * v[0] + r0[1] * v[1] + r0[2] * v[2],
+                     r0[0] * u[0] + r0[1] * u[1] + r0[2] * u[2]);
+  arc.sign = (sweep >= 0) ? 1.0f : -1.0f;
+  arc.L = L;
+  arc.s = 0.0f;
+  arc.feed = 0.0f;
+  arc.V = V;
+  arc.A = A;
+  arc.J = J;
+  arc.tAcc = tAcc;
+  arc.tCruise = tCruise;
+  arc.t = 0.0f;
+  arc.stepDelayUs = MAX_STEP_DELAY_US;
+  arc.lastStepUs = micros();
+
+  // Auto-enable the participating motors.
+  if (dx != 0 && !motorEnabled[0]) enableMotor(0);
+  if (dy != 0 && !motorEnabled[1]) enableMotor(1);
+  if (dz != 0 && !motorEnabled[2]) enableMotor(2);
+
+  // Log.
+  printTimestamp();
+  Serial.print(F("  ARC-START  L=")); Serial.print(L, 1);
+  Serial.print(F(" R=")); Serial.print(R, 1);
+  Serial.print(F(" sweep=")); Serial.print(sweep * 180.0f / PI, 1);
+  Serial.print(F(" V=")); Serial.print(V, 0);
+  Serial.println();
+  return true;
+}
+
+static void arcStep() {
+  // Advance time and recompute the S-curve feedrate.
+  arc.t += (float)arc.stepDelayUs / 1000000.0f;
+  float t = arc.t;
+  float v;
+  if (t <= arc.tAcc) {
+    v = sVelAt(t, arc.V, arc.A, arc.J);
+  } else if (t <= arc.tAcc + arc.tCruise) {
+    v = arc.V;
+  } else {
+    float dt = t - (arc.tAcc + arc.tCruise);
+    v = sVelAt(arc.tAcc - dt, arc.V, arc.A, arc.J);
+  }
+  arc.feed = v;
+
+  // Integrate path position.
+  arc.s += v * ((float)arc.stepDelayUs / 1000000.0f);
+  if (arc.s >= arc.L) {
+    arcFinish();
+    return;
+  }
+
+  // DDA: pulse each axis that crosses its next step boundary.
+  float phi = arc.alpha + arc.sign * (arc.s / arc.R);
+  float cp = cosf(phi), sp = sinf(phi);
+  for (uint8_t i = 0; i < 3; i++) {
+    float target = arc.center[i] + arc.R * (arc.u[i] * cp + arc.v[i] * sp);
+    int32_t tSteps = (int32_t)lroundf(target);
+    if (tSteps != motorPosition[i]) {
+      digitalWrite(motorStepPin(i), HIGH);
+      delayMicroseconds(STEP_PULSE_US);
+      digitalWrite(motorStepPin(i), LOW);
+      motorPosition[i] = tSteps;
+    }
+  }
+
+  // Next step delay from current feedrate.
+  float delayUs = 1000000.0f / (arc.feed > 1.0f ? arc.feed : 1.0f);
+  if (delayUs < MIN_STEP_DELAY_US) delayUs = MIN_STEP_DELAY_US;
+  if (delayUs > MAX_STEP_DELAY_US) delayUs = MAX_STEP_DELAY_US;
+  arc.stepDelayUs = (uint32_t)delayUs;
+}
+
+static void arcFinish() {
+  arc.active = false;
+  // Snap all axes to the exact endpoint.
+  float phi = arc.alpha + arc.sign * (arc.L / arc.R);
+  float cp = cosf(phi), sp = sinf(phi);
+  for (uint8_t i = 0; i < 3; i++) {
+    float target = arc.center[i] + arc.R * (arc.u[i] * cp + arc.v[i] * sp);
+    motorPosition[i] = (int32_t)lroundf(target);
+  }
+
+  printTimestamp();
+  Serial.println(F("  GROUP-DONE  (all axes)"));
+  Serial.print(F("  Final positions:"));
+  for (uint8_t i = 0; i < 3; i++) {
+    Serial.print(F("  M")); Serial.print(i);
+    Serial.print('=');      Serial.print(motorPosition[i]);
+    Serial.print(F(" steps  (")); printAngle(motorPosition[i]); Serial.print(')');
+  }
+  Serial.println();
+}
+
+static void arcAbort() {
+  arc.active = false;
+}
+
+// ---------------------------------------------------------------------------
+//  CONTINUOUS-ACCEL ENGINE  (G4, never stops)
+// ---------------------------------------------------------------------------
+
+static bool contMoveStart(float ax, float ay, float az,
+                          float vx, float vy, float vz, float dt) {
+  // Auto-enable all motors.
+  for (uint8_t i = 0; i < 3; i++) if (!motorEnabled[i]) enableMotor(i);
+
+  cont.active = true;
+  cont.acc[0] = ax; cont.acc[1] = ay; cont.acc[2] = az;
+  cont.vel[0] = vx; cont.vel[1] = vy; cont.vel[2] = vz;
+  cont.frac[0] = 0.0f; cont.frac[1] = 0.0f; cont.frac[2] = 0.0f;
+  cont.dt = dt;
+  cont.t = 0.0f;
+  // Start stepping at the cadence implied by the carried velocity, so the
+  // motor continues smoothly from the previous segment (no slow start).
+  float maxv = 0.0f;
+  for (uint8_t i = 0; i < 3; i++) {
+    float av = fabsf(cont.vel[i]);
+    if (av > maxv) maxv = av;
+  }
+  float delayUs = 1000000.0f / (maxv > 1.0f ? maxv : 1.0f);
+  if (delayUs < MIN_STEP_DELAY_US) delayUs = MIN_STEP_DELAY_US;
+  if (delayUs > MAX_STEP_DELAY_US) delayUs = MAX_STEP_DELAY_US;
+  cont.stepDelayUs = (uint32_t)delayUs;
+  // Prime the timer so the first step happens immediately (the motor is
+  // already moving from the previous segment).
+  cont.lastStepUs = micros() - cont.stepDelayUs;
+  return true;
+}
+
+static void contStep() {
+  float dtStep = (float)cont.stepDelayUs / 1000000.0f;
+  cont.t += dtStep;
+  if (cont.t >= cont.dt) {
+    contFinish();
+    return;
+  }
+
+  // Integrate velocity and position for each axis; pulse on step boundary.
+  for (uint8_t i = 0; i < 3; i++) {
+    cont.vel[i] += cont.acc[i] * dtStep;
+    cont.frac[i] += cont.vel[i] * dtStep;
+    int32_t steps = (int32_t)cont.frac[i];   // whole steps accumulated
+    if (steps != 0) {
+      cont.frac[i] -= (float)steps;
+      // Set the direction pin from the sign of the current velocity BEFORE
+      // pulsing.  Without this the continuous engine always drives the same
+      // physical direction regardless of the commanded / reversed velocity,
+      // so an oscillating command accumulates as one-way over-travel.
+      digitalWrite(motorDirPin(i), (cont.vel[i] < 0.0f) ? HIGH : LOW);
+      delayMicroseconds(1);                    // allow DIR to settle
+      int32_t target = motorPosition[i] + steps;
+      digitalWrite(motorStepPin(i), HIGH);
+      delayMicroseconds(STEP_PULSE_US);
+      digitalWrite(motorStepPin(i), LOW);
+      motorPosition[i] = target;
+    }
+  }
+
+  // Step cadence from the fastest-moving axis.
+  float maxv = 0.0f;
+  for (uint8_t i = 0; i < 3; i++) {
+    float av = fabsf(cont.vel[i]);
+    if (av > maxv) maxv = av;
+  }
+  float delayUs = 1000000.0f / (maxv > 1.0f ? maxv : 1.0f);
+  if (delayUs < MIN_STEP_DELAY_US) delayUs = MIN_STEP_DELAY_US;
+  if (delayUs > MAX_STEP_DELAY_US) delayUs = MAX_STEP_DELAY_US;
+  cont.stepDelayUs = (uint32_t)delayUs;
+}
+
+static void contFinish() {
+  cont.active = false;
+  // Chain the next queued G4 command immediately so the motor keeps stepping
+  // with no stop between segments.  The executor sends commands ahead (window),
+  // so the queue usually has the next segment ready.
+  if (!estopActive && queueCount > 0) {
+    const char *next = queueBuffer[queueTail];
+    if ((next[0] == 'G' || next[0] == 'g') && next[1] == '4') {
+      char cmd[SERIAL_BUF_SIZE];
+      if (queuePop(cmd, SERIAL_BUF_SIZE)) {
+        processCommand(cmd);
+      }
+    }
+  }
+  printTimestamp();
+  Serial.println(F("  GROUP-DONE  (all axes)"));
+}
+
+static void contAbort() {
+  cont.active = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,7 +1257,7 @@ static void clearQueue() {
 }
 
 static bool anyMotorActive() {
-  return mv[0].active || mv[1].active || mv[2].active;
+  return cont.active || arc.active || mv[0].active || mv[1].active || mv[2].active;
 }
 
 // ---------------------------------------------------------------------------
