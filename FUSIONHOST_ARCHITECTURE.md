@@ -29,11 +29,11 @@ at **200 Hz**).
 ```mermaid
 flowchart TD
     BAT[LiPo 3.7V Battery] -->|voltage divider| C3
-    P4[ESP32-P4<br/>WT9932P4-TINY] -->|GP-SPI2 master<br/>4-wire SPI| C3[ESP32-C3<br/>SPI slave + modem]
-    P4 -->|GP-SPI3 master<br/>4-wire SPI| IMU[ICM-42688-P<br/>IMU]
+    P4[ESP32-P4 WT9932P4-TINY] -->|SPI2 master 4wire| C3[ESP32-C3 SPI slave + modem]
+    P4 -->|SPI3 master 4wire| IMU[ICM-42688-P IMU]
     IMU -->|INT1 data-ready| P4
-    P4 -->|SDIO 4-line| SD[SD Card slot]
-    C3 -->|I2C (GPIO8/9)| INA[Adafruit INA219]
+    P4 -->|SDIO 4line| SD[SD Card slot]
+    C3 -->|I2C GPIO8/9| INA[Adafruit INA219]
 ```
 
 Two **independent SPI buses** on the P4 — the IMU and C3 never contend for bus
